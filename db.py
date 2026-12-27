@@ -38,10 +38,18 @@ def crear_tablas() -> None:
                     categoria   TEXT   NOT NULL
                 )
             """)
+            # Una sola fila con la última señal de actividad (ver
+            # comprobar_conexion).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS latido (
+                    id    INTEGER PRIMARY KEY CHECK(id = 1),
+                    visto TIMESTAMPTZ NOT NULL
+                )
+            """)
             # Activa Row-Level Security para que la API pública de Supabase
             # (clave anon) no pueda leer ni modificar las tablas. El backend
             # se conecta como propietario de las tablas y no se ve afectado.
-            for tabla in ("gastos", "presupuestos", "gastos_fijos"):
+            for tabla in ("gastos", "presupuestos", "gastos_fijos", "latido"):
                 cur.execute(f"ALTER TABLE {tabla} ENABLE ROW LEVEL SECURITY")
         conn.commit()
 
@@ -278,12 +286,26 @@ def empezar_mes(mes: str) -> tuple[int, int]:
     return insertados, len(fijos) - insertados
 
 def comprobar_conexion() -> None:
-    """Consulta mínima para comprobar que la base de datos responde.
-    La usa el endpoint /health (y mantiene activa la BD de Supabase)."""
+    """Comprueba que la base de datos responde y mantiene activa la BD de
+    Supabase. La usa el endpoint /health.
+
+    Un simple "SELECT 1" no bastó para evitar el aviso de pausa de Supabase,
+    así que se lee una tabla real y se actualiza la fila de "latido". Para no
+    saturar la BD, esa escritura solo ocurre si han pasado 6 horas desde la
+    anterior, por muchas visitas que reciba /health.
+    """
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT 1")
+            cur.execute("SELECT id FROM gastos LIMIT 1")
             cur.fetchone()
+            cur.execute(
+                """
+                INSERT INTO latido (id, visto) VALUES (1, now())
+                ON CONFLICT (id) DO UPDATE SET visto = EXCLUDED.visto
+                WHERE latido.visto < now() - INTERVAL '6 hours'
+                """
+            )
+        conn.commit()
     finally:
         conn.close()
