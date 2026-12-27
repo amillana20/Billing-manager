@@ -1,4 +1,5 @@
 import os
+import time
 import psycopg2
 import psycopg2.extras
 from datetime import date
@@ -38,18 +39,10 @@ def crear_tablas() -> None:
                     categoria   TEXT   NOT NULL
                 )
             """)
-            # Una sola fila con la última señal de actividad (ver
-            # comprobar_conexion).
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS latido (
-                    id    INTEGER PRIMARY KEY CHECK(id = 1),
-                    visto TIMESTAMPTZ NOT NULL
-                )
-            """)
             # Activa Row-Level Security para que la API pública de Supabase
             # (clave anon) no pueda leer ni modificar las tablas. El backend
             # se conecta como propietario de las tablas y no se ve afectado.
-            for tabla in ("gastos", "presupuestos", "gastos_fijos", "latido"):
+            for tabla in ("gastos", "presupuestos", "gastos_fijos"):
                 cur.execute(f"ALTER TABLE {tabla} ENABLE ROW LEVEL SECURITY")
         conn.commit()
 
@@ -285,27 +278,48 @@ def empezar_mes(mes: str) -> tuple[int, int]:
         conn.commit()
     return insertados, len(fijos) - insertados
 
+
+# ── Actividad para Supabase ────────────────────────────────────────────────────
+
+INTERVALO_ACTIVIDAD = 6 * 60 * 60  # segundos
+_ultima_actividad: float | None = None
+
+
 def comprobar_conexion() -> None:
     """Comprueba que la base de datos responde y mantiene activa la BD de
     Supabase. La usa el endpoint /health.
 
     Un simple "SELECT 1" no bastó para evitar el aviso de pausa de Supabase,
-    así que se lee una tabla real y se actualiza la fila de "latido". Para no
-    saturar la BD, esa escritura solo ocurre si han pasado 6 horas desde la
-    anterior, por muchas visitas que reciba /health.
+    así que se lee una tabla real y, como mucho cada 6 horas (y al arrancar),
+    se añade un gasto de prueba y se borra. Ambas cosas van en la misma
+    transacción: el gasto nunca es visible en la app y, si algo falla a
+    medias, no queda guardado.
     """
+    global _ultima_actividad
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM gastos LIMIT 1")
             cur.fetchone()
-            cur.execute(
-                """
-                INSERT INTO latido (id, visto) VALUES (1, now())
-                ON CONFLICT (id) DO UPDATE SET visto = EXCLUDED.visto
-                WHERE latido.visto < now() - INTERVAL '6 hours'
-                """
+
+            ahora = time.monotonic()
+            toca = (
+                _ultima_actividad is None
+                or ahora - _ultima_actividad >= INTERVALO_ACTIVIDAD
             )
+            if toca:
+                cur.execute(
+                    """
+                    INSERT INTO gastos (descripcion, importe, categoria, fecha)
+                    VALUES (%s, %s, %s, %s) RETURNING id
+                    """,
+                    ("[keep-alive]", 0.01, "Otros", date.today().isoformat()),
+                )
+                cur.execute(
+                    "DELETE FROM gastos WHERE id = %s", (cur.fetchone()[0],)
+                )
         conn.commit()
+        if toca:
+            _ultima_actividad = ahora
     finally:
         conn.close()
