@@ -1,8 +1,8 @@
 import os
-import time
 import psycopg2
 import psycopg2.extras
-from datetime import date
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # En local usa SQLite, en producción usa PostgreSQL
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -281,8 +281,20 @@ def empezar_mes(mes: str) -> tuple[int, int]:
 
 # ── Actividad para Supabase ────────────────────────────────────────────────────
 
-INTERVALO_ACTIVIDAD = 6 * 60 * 60  # segundos
-_ultima_actividad: float | None = None
+HORA_ACTIVIDAD = 4  # hora de España
+ZONA_HORARIA = ZoneInfo("Europe/Madrid")
+_ultima_actividad: date | None = None
+
+
+def _ahora() -> datetime:
+    return datetime.now(ZONA_HORARIA)
+
+
+def _dia_actividad() -> date:
+    """Día en curso, contando que cada día empieza a las HORA_ACTIVIDAD."""
+    # Sin zona horaria para restar horas de reloj (cambios de hora incluidos)
+    ahora = _ahora().replace(tzinfo=None)
+    return (ahora - timedelta(hours=HORA_ACTIVIDAD)).date()
 
 
 def comprobar_conexion() -> None:
@@ -290,10 +302,10 @@ def comprobar_conexion() -> None:
     Supabase. La usa el endpoint /health.
 
     Un simple "SELECT 1" no bastó para evitar el aviso de pausa de Supabase,
-    así que se lee una tabla real y, como mucho cada 6 horas (y al arrancar),
-    se añade un gasto de prueba y se borra. Ambas cosas van en la misma
-    transacción: el gasto nunca es visible en la app y, si algo falla a
-    medias, no queda guardado.
+    así que se lee una tabla real y, una vez al día, en la primera visita a
+    partir de las 4:00 (y también tras arrancar), se añade un gasto de prueba
+    y se borra. Ambas cosas van en la misma transacción: el gasto nunca es
+    visible en la app y, si algo falla a medias, no queda guardado.
     """
     global _ultima_actividad
     conn = _get_conn()
@@ -302,11 +314,8 @@ def comprobar_conexion() -> None:
             cur.execute("SELECT id FROM gastos LIMIT 1")
             cur.fetchone()
 
-            ahora = time.monotonic()
-            toca = (
-                _ultima_actividad is None
-                or ahora - _ultima_actividad >= INTERVALO_ACTIVIDAD
-            )
+            dia = _dia_actividad()
+            toca = _ultima_actividad != dia
             if toca:
                 cur.execute(
                     """
@@ -320,6 +329,6 @@ def comprobar_conexion() -> None:
                 )
         conn.commit()
         if toca:
-            _ultima_actividad = ahora
+            _ultima_actividad = dia
     finally:
         conn.close()
